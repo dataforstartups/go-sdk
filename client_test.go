@@ -116,6 +116,7 @@ func TestEndpointsHappyPaths(t *testing.T) {
 						"title": "Startup Directories",
 						"description": "Verified startup launch directories",
 						"schema_family": "directory",
+						"access": "free",
 						"fields": ["id", "name", "url"],
 						"updated_at": "2026-12-21"
 					},
@@ -124,6 +125,7 @@ func TestEndpointsHappyPaths(t *testing.T) {
 						"title": "X Launches",
 						"description": "Startup launch posts on X",
 						"schema_family": "x_launch",
+						"access": "free",
 						"fields": ["id", "handle", "likes"],
 						"updated_at": "2026-12-21"
 					}
@@ -135,6 +137,7 @@ func TestEndpointsHappyPaths(t *testing.T) {
 				"title": "Startup Directories",
 				"description": "Verified startup launch directories",
 				"schema_family": "directory",
+				"access": "free",
 				"updated_at": "2026-12-21",
 				"fields": [
 					{"name": "cost", "type": "enum", "values": ["free", "paid", "free_and_paid"], "description": "Listing cost"}
@@ -675,5 +678,136 @@ func TestQueryXLaunchesPerksAndPagesEarlyStop(t *testing.T) {
 	})
 	if !errors.Is(err, stopErr) || pages != 1 {
 		t.Fatalf("QueryPages = (%v, pages=%d), want (stopErr, 1)", err, pages)
+	}
+}
+
+func TestUnknownDatasetFamilyAndAccess(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/datasets":
+			_, _ = w.Write([]byte(`{"datasets":[{"id":"moon-bases","title":"Moon bases","description":"","schema_family":"moon_base","access":"invite_only","fields":["id"],"updated_at":"2026-12-31"}]}`))
+		case "/v1/datasets/moon-bases":
+			_, _ = w.Write([]byte(`{"dataset":"moon-bases","title":"Moon bases","description":"","schema_family":"moon_base","access":"invite_only","updated_at":"2026-12-31","fields":[]}`))
+		case "/v1/datasets/moon-bases/query":
+			_, _ = w.Write([]byte(`{"rows":[{"id":"base-1","crew":4}],"next_cursor":null}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient("dfs_test", WithBaseURL(srv.URL))
+	ctx := context.Background()
+
+	list, err := c.ListDatasets(ctx)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("ListDatasets = (%+v, %v)", list, err)
+	}
+	if list[0].ID != "moon-bases" || list[0].SchemaFamily != "moon_base" || list[0].Access != "invite_only" {
+		t.Fatalf("unknown values were lost: %+v", list[0])
+	}
+
+	desc, err := c.DescribeDataset(ctx, "moon-bases")
+	if err != nil || desc.SchemaFamily != "moon_base" || desc.Access != "invite_only" {
+		t.Fatalf("DescribeDataset = (%+v, %v)", desc, err)
+	}
+
+	page, err := c.QueryDataset(ctx, "moon-bases", nil)
+	if err != nil || len(page.Rows) != 1 || page.Rows[0]["crew"] != float64(4) {
+		t.Fatalf("QueryDataset = (%+v, %v)", page, err)
+	}
+}
+
+func TestQueryAllKeepsRowsWhenMonthRunsOut(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, code, checkoutURL string
+	}{
+		{
+			name:        "with checkout_url",
+			body:        `{"error":"row_limit_reached","message":"You used the 300 rows of this month.","checkout_url":"https://app.example/upgrade","resets_at":"2027-01-01T00:00:00.000Z"}`,
+			code:        "row_limit_reached",
+			checkoutURL: "https://app.example/upgrade",
+		},
+		{
+			name: "without checkout_url",
+			body: `{"error":"row_limit_reached","message":"You used the 300 rows of this month.","resets_at":"2027-01-01T00:00:00.000Z"}`,
+			code: "row_limit_reached",
+		},
+		{
+			name: "with a code this SDK does not know",
+			body: `{"error":"seat_limit_reached","message":"You used the 300 rows of this month.","resets_at":"2027-01-01T00:00:00.000Z"}`,
+			code: "seat_limit_reached",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req QueryRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				w.Header().Set("Content-Type", "application/json")
+				if req.Cursor == "" {
+					_, _ = w.Write([]byte(`{"rows":[{"id":"r1"},{"id":"r2"}],"next_cursor":"cur_2"}`))
+					return
+				}
+				w.WriteHeader(http.StatusPaymentRequired)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			c := NewClient("dfs_test", WithBaseURL(srv.URL))
+			rows, err := c.QueryAll(context.Background(), DatasetStartupDirectories, nil)
+			if len(rows) != 2 || rows[0]["id"] != "r1" || rows[1]["id"] != "r2" {
+				t.Fatalf("rows = %+v, want r1 and r2", rows)
+			}
+
+			var payErr *PaymentRequiredError
+			if !errors.As(err, &payErr) {
+				t.Fatalf("expected *PaymentRequiredError, got %T (%v)", err, err)
+			}
+			if payErr.Code != tc.code || payErr.CheckoutURL != tc.checkoutURL ||
+				payErr.Message != "You used the 300 rows of this month." ||
+				payErr.ResetsAt != "2027-01-01T00:00:00.000Z" {
+				t.Fatalf("unexpected payErr: %+v", payErr)
+			}
+		})
+	}
+}
+
+func TestTypedRowsOfNewFamilies(t *testing.T) {
+	bodies := map[string]string{
+		"/v1/datasets/ambassador-programs/query": `{"rows":[{"id":"a1","company":"Acme","program_type":"student","apply_url":null}],"next_cursor":null}`,
+		"/v1/datasets/founder-posts/query":       `{"rows":[{"id":"p1","platform":"linkedin","followers":null,"likes":7,"vs_usual":2.5}],"next_cursor":"cur_25","preview_limited":true}`,
+		"/v1/datasets/ugc-posts/query":           `{"rows":[{"id":"u1","platform":"TikTok","views":12000,"has_transcript":true}],"next_cursor":null}`,
+		"/v1/datasets/angel-investors/query":     `{"rows":[{"id":"i1","name":"Ada","check_max_usd":100000,"pitch_route":"direct"}],"next_cursor":null}`,
+		"/v1/datasets/startup-directories/query": `{"rows":[{"id":"d1","requires_account":null,"requires_backlink":false,"traffic_trend_pct":-3.5}],"next_cursor":null}`,
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(bodies[r.URL.Path]))
+	}))
+	defer srv.Close()
+
+	c := NewClient("dfs_test", WithBaseURL(srv.URL))
+	ctx := context.Background()
+
+	amb, err := c.QueryAmbassadors(ctx, DatasetAmbassadorPrograms, nil)
+	if err != nil || amb.Rows[0].ProgramType != "student" || amb.Rows[0].ApplyURL != nil || amb.PreviewLimited {
+		t.Fatalf("QueryAmbassadors = (%+v, %v)", amb, err)
+	}
+	posts, err := c.QueryPosts(ctx, DatasetFounderPosts, nil)
+	if err != nil || posts.Rows[0].VSUsual != 2.5 || posts.Rows[0].Followers != nil || !posts.PreviewLimited {
+		t.Fatalf("QueryPosts = (%+v, %v)", posts, err)
+	}
+	ugc, err := c.QueryUGC(ctx, DatasetUGCPosts, nil)
+	if err != nil || *ugc.Rows[0].Views != 12000 || !ugc.Rows[0].HasTranscript {
+		t.Fatalf("QueryUGC = (%+v, %v)", ugc, err)
+	}
+	angels, err := c.QueryAngels(ctx, DatasetAngelInvestors, nil)
+	if err != nil || *angels.Rows[0].CheckMaxUSD != 100000 || angels.Rows[0].PitchRoute != "direct" {
+		t.Fatalf("QueryAngels = (%+v, %v)", angels, err)
+	}
+	dirs, err := c.QueryDirectories(ctx, DatasetStartupDirectories, nil)
+	if err != nil || dirs.Rows[0].RequiresAccount != nil || dirs.Rows[0].RequiresBacklink == nil || *dirs.Rows[0].TrafficTrendPct != -3.5 {
+		t.Fatalf("QueryDirectories = (%+v, %v)", dirs, err)
 	}
 }

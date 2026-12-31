@@ -18,6 +18,8 @@ var (
 
 // APIError is the base error returned for non-2xx responses from the DataForStartups API.
 // Neither the Authorization header nor the API token is ever stored or formatted in any error.
+//
+// Code is the code the API sent, as is. The API can add new ones.
 type APIError struct {
 	StatusCode int    `json:"status_code"`
 	Code       string `json:"error"`
@@ -49,10 +51,16 @@ func (e *AuthenticationError) Unwrap() error {
 	return e.APIError
 }
 
-// PaymentRequiredError represents an HTTP 402 response indicating a plan upgrade is required.
+// PaymentRequiredError represents an HTTP 402 response. Code says which one it is:
+//   - "payment_required": the Free plan does not include this.
+//   - "row_limit_reached": the rows of this month are used up, or an export has more rows
+//     than are left. ResetsAt says when new ones come.
 type PaymentRequiredError struct {
 	*APIError
+	// CheckoutURL is where to upgrade. Empty when a bigger plan does not help.
 	CheckoutURL string `json:"checkout_url,omitempty"`
+	// ResetsAt is the RFC 3339 time the next rows come. Empty unless the API sent it.
+	ResetsAt string `json:"resets_at,omitempty"`
 }
 
 func (e *PaymentRequiredError) Unwrap() error {
@@ -103,6 +111,7 @@ type apiErrorPayload struct {
 	Error       string `json:"error"`
 	Message     string `json:"message"`
 	CheckoutURL string `json:"checkout_url,omitempty"`
+	ResetsAt    string `json:"resets_at,omitempty"`
 }
 
 func redactSecrets(text, token string) string {
@@ -173,6 +182,7 @@ func buildAPIError(statusCode int, body []byte, retryAfterHeader string, now tim
 		return &PaymentRequiredError{
 			APIError:    base,
 			CheckoutURL: redactSecrets(strings.TrimSpace(payload.CheckoutURL), token),
+			ResetsAt:    redactSecrets(strings.TrimSpace(payload.ResetsAt), token),
 		}
 	case http.StatusTooManyRequests:
 		var retrySecs *float64
